@@ -32,6 +32,15 @@ uv run --frozen uvicorn --factory app.entrypoints.http.main:create_app --app-dir
 
 Для запуска в контейнере выполните `docker compose up -d --build --wait object-storage-service` из корня Andruha после [подготовки общего окружения](https://github.com/yemeal/andruha-messenger/blob/main/docs/local-development.md). В Compose сервис доступен остальным контейнерам на порту `8005`.
 
+### Контейнер отдельно
+
+```powershell
+docker buildx bake -f compose.build.yml --load --set object-storage-service.tags=andruha/object-storage-service:local object-storage-service
+docker run --rm -p 127.0.0.1:8005:8005 andruha/object-storage-service:local
+```
+
+Контейнер читает `HOST` и `PORT` из окружения. Если меняете `PORT`, поменяйте и внутренний порт в `-p`.
+
 ## Проверки
 
 Из корня сервиса выполните unit-тесты, проверку запуска HTTP и проверки качества.
