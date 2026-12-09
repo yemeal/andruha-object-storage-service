@@ -1,0 +1,13 @@
+services:
+  object-storage-service:
+    build:
+      context: .
+      target: runtime
+      x-bake:
+        no-cache-filter: [base]
+      additional_contexts:
+        python-base: docker-image://${OBJECT_STORAGE_PYTHON_IMAGE:-docker.io/library/python:3.14-slim-bookworm}
+        uv-tool: docker-image://${OBJECT_STORAGE_UV_IMAGE:-ghcr.io/astral-sh/uv:0.12.17}
+      args:
+        APP_UID: "${OBJECT_STORAGE_APP_UID:-10001}"
+        APP_GID: "${OBJECT_STORAGE_APP_GID:-10001}"
