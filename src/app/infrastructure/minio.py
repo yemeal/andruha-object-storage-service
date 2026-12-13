@@ -1,0 +1,211 @@
+"""Подписывает операции и проверяет загруженные байты в приватном S3."""
+
+import hashlib
+from contextlib import closing
+from io import BytesIO
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+from PIL import Image, UnidentifiedImageError
+
+from app.application.services.storage import SignedUpload
+from app.core.storage import StorageSettings
+from app.domain.storage import (
+    InvalidObjectContentError,
+    Purpose,
+    StorageError,
+    StoredObject,
+)
+
+CHUNK_BYTES = 64 * 1024
+MAX_AVATAR_SIDE = 4096
+AVATAR_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+
+
+class MinioBlobs:
+    def __init__(self, settings: StorageSettings) -> None:
+        session = boto3.session.Session(
+            aws_access_key_id=settings.access_key,
+            aws_secret_access_key=settings.secret_key,
+            region_name=settings.region,
+        )
+        config = Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            connect_timeout=2,
+            read_timeout=4,
+            retries={"total_max_attempts": 1},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        )
+        self._writer = session.client(
+            "s3", endpoint_url=settings.endpoint, config=config
+        )
+        self._upload_signer = session.client(
+            "s3", endpoint_url=settings.public_endpoint, config=config
+        )
+        self._reader = self._writer
+        self._download_signer = self._upload_signer
+        if settings.read_access_key:
+            reader = boto3.session.Session(
+                aws_access_key_id=settings.read_access_key,
+                aws_secret_access_key=settings.read_secret_key,
+                region_name=settings.region,
+            )
+            self._reader = reader.client(
+                "s3", endpoint_url=settings.endpoint, config=config
+            )
+            self._download_signer = reader.client(
+                "s3", endpoint_url=settings.public_endpoint, config=config
+            )
+        self._bucket = settings.bucket
+
+    def initialize(self) -> None:
+        try:
+            self._reader.head_bucket(Bucket=self._bucket)
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                raise
+            try:
+                self._writer.create_bucket(Bucket=self._bucket)
+            except ClientError as conflict:
+                if conflict.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
+                    raise
+
+    def ready(self) -> bool:
+        try:
+            self._reader.head_bucket(Bucket=self._bucket)
+        except BotoCoreError, ClientError:
+            return False
+        return True
+
+    def sign_upload(self, stored: StoredObject, expires_in: int) -> SignedUpload:
+        intent = stored.intent
+        try:
+            url = self._upload_signer.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": self._bucket,
+                    "Key": stored.key,
+                    "ContentType": intent.media_type,
+                    "ContentLength": intent.size_bytes,
+                    "ChecksumSHA256": intent.sha256_base64,
+                    "IfNoneMatch": "*",
+                },
+                ExpiresIn=expires_in,
+            )
+        except (BotoCoreError, ClientError) as error:
+            raise StorageError("backend_unavailable") from error
+        return SignedUpload(
+            url,
+            {
+                "Content-Type": intent.media_type,
+                "Content-Length": str(intent.size_bytes),
+                "x-amz-checksum-sha256": intent.sha256_base64,
+                "If-None-Match": "*",
+            },
+        )
+
+    def inspect(self, stored: StoredObject) -> None:
+        intent = stored.intent
+        try:
+            result = self._reader.get_object(Bucket=self._bucket, Key=stored.key)
+            with closing(result["Body"]) as stream:
+                if result["ContentLength"] != intent.size_bytes:
+                    raise InvalidObjectContentError("size_mismatch")
+                if result["ContentType"] != intent.media_type:
+                    raise InvalidObjectContentError("media_type_mismatch")
+                digest = hashlib.sha256()
+                size = 0
+                header = b""
+                avatar = BytesIO() if intent.purpose is Purpose.AVATAR else None
+                for chunk in stream.iter_chunks(CHUNK_BYTES):
+                    size += len(chunk)
+                    if size > intent.size_bytes:
+                        raise InvalidObjectContentError("size_mismatch")
+                    digest.update(chunk)
+                    if len(header) < 32:
+                        header += chunk[: 32 - len(header)]
+                    if avatar is not None:
+                        avatar.write(chunk)
+                if size != intent.size_bytes:
+                    raise InvalidObjectContentError("size_mismatch")
+                if digest.digest() != intent.sha256:
+                    raise InvalidObjectContentError("checksum_mismatch")
+                if _detect_media_type(header) != intent.media_type:
+                    raise InvalidObjectContentError("media_type_mismatch")
+                if avatar is not None:
+                    _verify_avatar(avatar, intent.media_type)
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "NoSuchKey":
+                raise StorageError("object_not_uploaded") from error
+            raise StorageError("backend_unavailable") from error
+        except BotoCoreError as error:
+            raise StorageError("backend_unavailable") from error
+
+    def sign_download(self, stored: StoredObject, expires_in: int) -> str:
+        try:
+            return self._download_signer.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": self._bucket,
+                    "Key": stored.key,
+                    "ResponseContentType": stored.intent.media_type,
+                    "ResponseContentDisposition": "attachment",
+                    "ResponseCacheControl": "private, no-store",
+                },
+                ExpiresIn=expires_in,
+            )
+        except (BotoCoreError, ClientError) as error:
+            raise StorageError("backend_unavailable") from error
+
+    def delete(self, stored: StoredObject) -> None:
+        try:
+            self._writer.delete_object(Bucket=self._bucket, Key=stored.key)
+        except (BotoCoreError, ClientError) as error:
+            raise StorageError("backend_unavailable") from error
+
+
+def _detect_media_type(header: bytes) -> str | None:
+    for signature, media_type in (
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"OggS", "audio/ogg"),
+        (b"%PDF-", "application/pdf"),
+        (b"ID3", "audio/mpeg"),
+    ):
+        if header.startswith(signature):
+            return media_type
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return "image/webp"
+    if header[4:8] == b"ftyp":
+        return "video/mp4"
+    if (
+        len(header) >= 4
+        and header[0] == 0xFF
+        and header[1] & 0xE0 == 0xE0
+        and header[1] & 0x06
+    ):
+        return "audio/mpeg"
+    return None
+
+
+def _verify_avatar(blob: BytesIO, media_type: str) -> None:
+    try:
+        with Image.open(blob, formats=[AVATAR_FORMATS[media_type]]) as avatar:
+            if max(avatar.size) > MAX_AVATAR_SIDE:
+                raise InvalidObjectContentError("avatar_dimensions_out_of_range")
+            avatar.verify()
+        blob.seek(0)
+        with Image.open(blob, formats=[AVATAR_FORMATS[media_type]]) as avatar:
+            avatar.load()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        SyntaxError,
+        Image.DecompressionBombError,
+    ) as error:
+        raise InvalidObjectContentError("media_type_mismatch") from error
