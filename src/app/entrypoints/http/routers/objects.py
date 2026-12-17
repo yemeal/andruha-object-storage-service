@@ -17,6 +17,7 @@ from app.domain.storage import (
     StorageError,
     StoredObject,
     UploadIntent,
+    Variant,
 )
 from app.infrastructure.storage_runtime import StorageRuntime
 
@@ -41,6 +42,8 @@ _ERROR_STATUS = {
     "checksum_mismatch": 422,
     "avatar_dimensions_out_of_range": 422,
     "upload_limit_reached": 429,
+    "variant_pending": 409,
+    "variant_unavailable": 422,
 }
 
 
@@ -66,10 +69,13 @@ def access_actor(
 
 def storage_error(_request: Request, error: Exception) -> JSONResponse:
     code = str(error)
+    headers = {"Cache-Control": "no-store"}
+    if code == "variant_pending":
+        headers["Retry-After"] = "1"
     return JSONResponse(
         {"code": f"storage.{code}"},
         status_code=_ERROR_STATUS.get(code, 503),
-        headers={"Cache-Control": "no-store"},
+        headers=headers,
     )
 
 
@@ -138,6 +144,7 @@ class DownloadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     purpose: Purpose
+    variant: Variant = Variant.ORIGINAL
 
 
 class DownloadResponse(BaseModel):
@@ -225,5 +232,5 @@ def download_ticket(
     response: Response,
 ) -> DownloadResponse:
     response.headers["Cache-Control"] = "no-store"
-    ticket = runtime.storage.download(object_id, body.purpose)
+    ticket = runtime.storage.download(object_id, body.purpose, body.variant)
     return DownloadResponse(url=ticket.url, expiresAt=ticket.expires_at)

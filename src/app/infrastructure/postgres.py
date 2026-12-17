@@ -11,19 +11,32 @@ from psycopg import Connection
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import class_row
 
+from app.application.services.variants import VariantJob
 from app.core.storage import PostgresStorageSettings
 from app.domain.storage import (
+    VARIANT_VERSION,
+    MediaVariants,
     ObjectStatus,
     Purpose,
     StorageError,
     StoredObject,
     UploadIntent,
+    Variant,
 )
 
 OBJECT_COLUMNS = (
     "object_id, owner_id, purpose, media_type, size_bytes, sha256, status, "
     "created_at, upload_expires_at, rejection, file_name, as_file"
 )
+VARIANT_COLUMNS = "thumbnail, preview, failed, attempts"
+
+
+def _enqueue(conn: Connection[tuple], object_id: UUID, now: datetime) -> None:
+    conn.execute(
+        "INSERT INTO media_variants (object_id, version, next_attempt_at) "
+        "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+        (object_id, VARIANT_VERSION, now),
+    )
 
 
 class PostgresObjects:
@@ -53,6 +66,7 @@ class PostgresObjects:
         try:
             with self._connect() as conn:
                 conn.execute("SELECT file_name, as_file FROM stored_objects LIMIT 0")
+                conn.execute("SELECT thumbnail, preview FROM media_variants LIMIT 0")
                 return True
         except psycopg.Error:
             return False
@@ -156,12 +170,16 @@ class PostgresObjects:
                 (status.value, rejection, object_id, now),
             )
             row = cursor.fetchone()
-            if row is None:
-                cursor.execute(
-                    f"SELECT {OBJECT_COLUMNS} FROM stored_objects WHERE object_id = %s",
-                    (object_id,),
-                )
-                row = cursor.fetchone()
+            if row is not None:
+                stored = row.object()
+                if stored.status is ObjectStatus.READY and stored.intent.needs_variants:
+                    _enqueue(conn, object_id, now)
+                return stored
+            cursor.execute(
+                f"SELECT {OBJECT_COLUMNS} FROM stored_objects WHERE object_id = %s",
+                (object_id,),
+            )
+            row = cursor.fetchone()
             if row is None:
                 raise StorageError("object_not_found")
             return row.object()
@@ -172,10 +190,70 @@ class PostgresObjects:
             conn.cursor(row_factory=class_row(_Row)) as cursor,
         ):
             cursor.execute(
-                f"SELECT {OBJECT_COLUMNS} FROM stored_objects WHERE object_id = ANY(%s)",
-                (list(ids),),
+                f"SELECT {OBJECT_COLUMNS}, {VARIANT_COLUMNS} FROM stored_objects "
+                "LEFT JOIN (SELECT * FROM media_variants WHERE version = %s) variants "
+                "USING (object_id) WHERE object_id = ANY(%s)",
+                (VARIANT_VERSION, list(ids)),
             )
             return {row.object_id: row.object() for row in cursor.fetchall()}
+
+    def enqueue_variant(self, object_id: UUID, now: datetime) -> None:
+        with self._transaction() as conn:
+            _enqueue(conn, object_id, now)
+
+    def claim_variant(self, now: datetime, lease: timedelta) -> VariantJob | None:
+        with (
+            self._transaction() as conn,
+            conn.cursor(row_factory=class_row(_Row)) as cursor,
+        ):
+            cursor.execute(
+                "WITH claimed AS ("
+                "UPDATE media_variants SET next_attempt_at = %s, attempts = attempts + 1 "
+                "WHERE version = %s AND object_id = ("
+                "SELECT object_id FROM media_variants WHERE version = %s "
+                "AND next_attempt_at <= %s ORDER BY next_attempt_at, object_id "
+                "LIMIT 1 FOR UPDATE SKIP LOCKED) "
+                f"RETURNING object_id, {VARIANT_COLUMNS}) "
+                f"SELECT {OBJECT_COLUMNS}, {VARIANT_COLUMNS} FROM stored_objects "
+                "JOIN claimed USING (object_id) WHERE status = 'ready'",
+                (now + lease, VARIANT_VERSION, VARIANT_VERSION, now),
+            )
+            row = cursor.fetchone()
+            return VariantJob(row.object(), row.attempts) if row is not None else None
+
+    def publish_variant(self, job: VariantJob, variant: Variant) -> None:
+        thumbnail = variant is Variant.THUMBNAIL
+        preview = variant is Variant.PREVIEW
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE media_variants SET thumbnail = thumbnail OR %s, preview = preview OR %s, "
+                "next_attempt_at = CASE WHEN (thumbnail OR %s) AND (preview OR %s) "
+                "THEN NULL ELSE next_attempt_at END "
+                "WHERE object_id = %s AND version = %s AND attempts = %s",
+                (
+                    thumbnail,
+                    preview,
+                    thumbnail,
+                    preview,
+                    job.stored.object_id,
+                    VARIANT_VERSION,
+                    job.attempt,
+                ),
+            )
+
+    def fail_variant(self, job: VariantJob, retry_at: datetime | None) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE media_variants SET failed = %s, next_attempt_at = %s "
+                "WHERE object_id = %s AND version = %s AND attempts = %s",
+                (
+                    retry_at is None,
+                    retry_at,
+                    job.stored.object_id,
+                    VARIANT_VERSION,
+                    job.attempt,
+                ),
+            )
 
     def claim_cleanup(
         self, now: datetime, batch_size: int, lease: timedelta
@@ -217,8 +295,19 @@ class _Row:
     rejection: str | None
     file_name: str | None
     as_file: bool
+    thumbnail: bool | None = None
+    preview: bool | None = None
+    failed: bool | None = None
+    attempts: int = 0
 
     def object(self) -> StoredObject:
+        variants = None
+        if (
+            self.thumbnail is not None
+            and self.preview is not None
+            and self.failed is not None
+        ):
+            variants = MediaVariants(self.thumbnail, self.preview, self.failed)
         return StoredObject(
             self.object_id,
             self.owner_id,
@@ -234,4 +323,5 @@ class _Row:
             self.created_at,
             self.upload_expires_at,
             self.rejection,
+            variants,
         )

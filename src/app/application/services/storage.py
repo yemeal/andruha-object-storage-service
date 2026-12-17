@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID, uuid7
 
+from app.application.services.variants import VariantWorker
 from app.domain.storage import (
     InvalidObjectContentError,
     ObjectStatus,
@@ -13,6 +14,7 @@ from app.domain.storage import (
     StorageError,
     StoredObject,
     UploadIntent,
+    Variant,
 )
 
 CLEANUP_BATCH_SIZE = 32
@@ -38,6 +40,8 @@ class ObjectRepository(Protocol):
 
     def lookup(self, ids: tuple[UUID, ...]) -> dict[UUID, StoredObject]: ...
 
+    def enqueue_variant(self, object_id: UUID, now: datetime) -> None: ...
+
     def claim_cleanup(
         self, now: datetime, batch_size: int, lease: timedelta
     ) -> tuple[StoredObject, ...]: ...
@@ -54,9 +58,11 @@ class SignedUpload:
 class ObjectBlobs(Protocol):
     def sign_upload(self, stored: StoredObject, expires_in: int) -> SignedUpload: ...
 
-    def inspect(self, stored: StoredObject) -> None: ...
+    def inspect(self, stored: StoredObject) -> bytes | None: ...
 
-    def sign_download(self, stored: StoredObject, expires_in: int) -> str: ...
+    def sign_download(
+        self, stored: StoredObject, expires_in: int, variant: Variant
+    ) -> str: ...
 
     def delete(self, stored: StoredObject) -> None: ...
 
@@ -84,6 +90,7 @@ class ObjectStorage:
         hourly_limit: int,
         cleanup_grace: timedelta,
         download_ttl: timedelta = timedelta(minutes=5),
+        variants: VariantWorker | None = None,
     ) -> None:
         self._repository = repository
         self._blobs = blobs
@@ -92,6 +99,7 @@ class ObjectStorage:
         self._hourly_limit = hourly_limit
         self._cleanup_grace = cleanup_grace
         self._download_ttl = download_ttl
+        self._variants = variants
 
     def create_upload(
         self, owner_id: UUID, request_id: UUID, intent: UploadIntent
@@ -129,13 +137,20 @@ class ObjectStorage:
             and stored.upload_expires_at > self._clock()
         ):
             rejection = None
+            source = None
             try:
-                self._blobs.inspect(stored)
+                source = self._blobs.inspect(stored)
             except InvalidObjectContentError as error:
                 rejection = str(error)
             stored = self._repository.record_inspection(
                 object_id, self._clock(), rejection
             )
+            if (
+                self._variants is not None
+                and stored.status is ObjectStatus.READY
+                and stored.intent.needs_variants
+            ):
+                self._variants.notify(object_id, source)
         if stored.status is ObjectStatus.READY:
             return stored
         if stored.rejection is not None:
@@ -154,12 +169,25 @@ class ObjectStorage:
             raise StorageError("object_not_found")
         return ordered
 
-    def download(self, object_id: UUID, purpose: Purpose) -> DownloadTicket:
+    def download(
+        self, object_id: UUID, purpose: Purpose, variant: Variant = Variant.ORIGINAL
+    ) -> DownloadTicket:
         stored = _ready_object(
             self._repository.lookup((object_id,)), object_id, purpose
         )
+        if variant is not Variant.ORIGINAL:
+            if not stored.intent.needs_variants:
+                raise StorageError("variant_unavailable")
+            if stored.variants is None:
+                self._repository.enqueue_variant(object_id, self._clock())
+                if self._variants is not None:
+                    self._variants.notify(object_id)
+                raise StorageError("variant_pending")
+            stored.variants.require_ready(variant)
         expires_at = self._clock() + self._download_ttl
-        url = self._blobs.sign_download(stored, int(self._download_ttl.total_seconds()))
+        url = self._blobs.sign_download(
+            stored, int(self._download_ttl.total_seconds()), variant
+        )
         return DownloadTicket(url, expires_at)
 
     def cleanup(self) -> None:

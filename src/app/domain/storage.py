@@ -44,6 +44,43 @@ class ObjectStatus(StrEnum):
     DELETED = "deleted"
 
 
+class Variant(StrEnum):
+    ORIGINAL = "original"
+    THUMBNAIL = "thumbnail"
+    PREVIEW = "preview"
+
+
+VARIANT_VERSION = 1
+VARIANT_TYPE = "image/webp"
+VARIANT_SIZES = {Variant.THUMBNAIL: 320, Variant.PREVIEW: 960}
+
+
+@dataclass(frozen=True, slots=True)
+class MediaVariants:
+    """Готовность обложек одного оригинала для текущей версии обработки."""
+
+    thumbnail: bool
+    preview: bool
+    failed: bool
+
+    @property
+    def missing(self) -> tuple[Variant, ...]:
+        return tuple(
+            variant
+            for variant, ready in (
+                (Variant.THUMBNAIL, self.thumbnail),
+                (Variant.PREVIEW, self.preview),
+            )
+            if not ready
+        )
+
+    def require_ready(self, variant: Variant) -> None:
+        if variant in self.missing:
+            raise StorageError(
+                "variant_unavailable" if self.failed else "variant_pending"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class UploadIntent:
     purpose: Purpose
@@ -98,6 +135,14 @@ class UploadIntent:
     def sha256_base64(self) -> str:
         return base64.b64encode(self.sha256).decode("ascii")
 
+    @property
+    def needs_variants(self) -> bool:
+        return (
+            self.purpose is Purpose.ATTACHMENT
+            and not self.as_file
+            and self.media_type in AVATAR_TYPES | {"image/gif", "video/mp4"}
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class StoredObject:
@@ -108,7 +153,15 @@ class StoredObject:
     created_at: datetime
     upload_expires_at: datetime
     rejection: str | None = None
+    variants: MediaVariants | None = None
 
     @property
     def key(self) -> str:
         return f"{self.intent.purpose}/{self.object_id}"
+
+    def variant_key(self, variant: Variant) -> str:
+        if variant is Variant.ORIGINAL:
+            return self.key
+        if not self.intent.needs_variants:
+            raise StorageError("variant_unavailable")
+        return f"{self.key}/v{VARIANT_VERSION}/{VARIANT_SIZES[variant]}.webp"

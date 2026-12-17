@@ -3,8 +3,10 @@
 from datetime import UTC, datetime, timedelta
 
 from app.application.services.storage import ObjectStorage
+from app.application.services.variants import VariantWorker
 from app.core.storage import StorageSettings
 from app.infrastructure.access_tokens import AccessTokenVerifier
+from app.infrastructure.media import MediaRenderer
 from app.infrastructure.migrations import upgrade_schema
 from app.infrastructure.minio import MinioBlobs
 from app.infrastructure.postgres import PostgresObjects
@@ -20,6 +22,9 @@ class StorageRuntime:
             upgrade_schema(settings.postgres)
             if settings.create_bucket:
                 self._blobs.initialize()
+        self.variants = VariantWorker(
+            self._repository, self._blobs, MediaRenderer(), lambda: datetime.now(UTC)
+        )
         self.storage = ObjectStorage(
             self._repository,
             self._blobs,
@@ -28,6 +33,7 @@ class StorageRuntime:
             hourly_limit=settings.uploads_per_hour,
             cleanup_grace=timedelta(seconds=settings.cleanup_grace_seconds),
             download_ttl=timedelta(seconds=settings.download_ttl_seconds),
+            variants=self.variants,
         )
 
     def ready(self) -> bool:

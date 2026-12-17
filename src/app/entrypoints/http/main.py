@@ -36,24 +36,45 @@ async def cleanup_expired(runtime: StorageRuntime, stop: asyncio.Event) -> None:
             continue
 
 
+async def generate_variants(runtime: StorageRuntime, stop: asyncio.Event) -> None:
+    worker = runtime.variants
+    delay = 2
+    while not stop.is_set():
+        worker.wakeup.clear()
+        try:
+            if await run_in_threadpool(worker.process_one):
+                delay = 2
+                continue
+        except StorageError:
+            logger.warning("media generation backend unavailable")
+        # В обычном режиме будит finalize. Опрос нужен для восстановления после сбоя.
+        if not stop.is_set():
+            await asyncio.to_thread(worker.wakeup.wait, delay)
+            delay = min(delay * 2, 30)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     storage_settings = StorageSettings.from_env()
     stop = asyncio.Event()
-    worker = None
+    workers = []
     if storage_settings is not None:
         runtime = await run_in_threadpool(StorageRuntime, storage_settings)
         app.state.storage_runtime = runtime
-        worker = asyncio.create_task(cleanup_expired(runtime, stop))
+        workers = [
+            asyncio.create_task(cleanup_expired(runtime, stop)),
+            asyncio.create_task(generate_variants(runtime, stop)),
+        ]
     app.state.ready = True
     logger.info("application started", version=app.version)
     try:
         yield
     finally:
         app.state.ready = False
-        if worker is not None:
+        if workers:
             stop.set()
-            await worker
+            runtime.variants.wakeup.set()
+            await asyncio.gather(*workers)
         app.state.storage_runtime = None
         logger.info("application shutting down")
 

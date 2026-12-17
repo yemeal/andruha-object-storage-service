@@ -128,7 +128,13 @@ def assemble(root: Path, venv: Path) -> None:
         stdlib / path.relative_to(stdlib_target) for path in stdlib_target.rglob("*.so")
     )
     wheels = (*venv.rglob("*.so"), *venv.rglob("*.so.*"))
-    libraries = linked_libraries((python, *extensions, *wheels))
+    # У FFmpeg есть собственные системные зависимости помимо расширений Python.
+    ffmpeg = tuple(
+        venv.glob("lib/python*/site-packages/imageio_ffmpeg/binaries/ffmpeg-*")
+    )
+    if not ffmpeg:
+        raise RuntimeError("The imageio-ffmpeg wheel has no bundled decoder")
+    libraries = linked_libraries((python, *extensions, *wheels, *ffmpeg))
     # NSS и провайдеры OpenSSL загружаются по мере использования.
     library_dirs = {
         path.resolve().parent for path in libraries if not path.is_relative_to(venv)

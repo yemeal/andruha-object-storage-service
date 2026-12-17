@@ -3,6 +3,7 @@
 import hashlib
 from contextlib import closing
 from io import BytesIO
+from threading import BoundedSemaphore
 
 import boto3
 from botocore.config import Config
@@ -12,10 +13,13 @@ from PIL import Image, UnidentifiedImageError
 from app.application.services.storage import SignedUpload
 from app.core.storage import StorageSettings
 from app.domain.storage import (
+    VARIANT_SIZES,
+    VARIANT_TYPE,
     InvalidObjectContentError,
     Purpose,
     StorageError,
     StoredObject,
+    Variant,
 )
 
 CHUNK_BYTES = 64 * 1024
@@ -60,6 +64,7 @@ class MinioBlobs:
                 "s3", endpoint_url=settings.public_endpoint, config=config
             )
         self._bucket = settings.bucket
+        self._buffers = BoundedSemaphore(2)
 
     def initialize(self) -> None:
         try:
@@ -107,7 +112,21 @@ class MinioBlobs:
             },
         )
 
-    def inspect(self, stored: StoredObject) -> None:
+    def inspect(self, stored: StoredObject) -> bytes | None:
+        if stored.intent.needs_variants and self._buffers.acquire(blocking=False):
+            try:
+                return self.read_original(stored)
+            finally:
+                self._buffers.release()
+        return self._inspect(stored, capture=False)
+
+    def read_original(self, stored: StoredObject) -> bytes:
+        content = self._inspect(stored, capture=True)
+        if content is None:
+            raise StorageError("object_not_uploaded")
+        return content
+
+    def _inspect(self, stored: StoredObject, *, capture: bool) -> bytes | None:
         intent = stored.intent
         try:
             result = self._reader.get_object(Bucket=self._bucket, Key=stored.key)
@@ -119,7 +138,8 @@ class MinioBlobs:
                 digest = hashlib.sha256()
                 size = 0
                 header = b""
-                avatar = BytesIO() if intent.purpose is Purpose.AVATAR else None
+                avatar = intent.purpose is Purpose.AVATAR
+                buffer = BytesIO() if avatar or capture else None
                 for chunk in stream.iter_chunks(CHUNK_BYTES):
                     size += len(chunk)
                     if size > intent.size_bytes:
@@ -127,16 +147,17 @@ class MinioBlobs:
                     digest.update(chunk)
                     if len(header) < 32:
                         header += chunk[: 32 - len(header)]
-                    if avatar is not None:
-                        avatar.write(chunk)
+                    if buffer is not None:
+                        buffer.write(chunk)
                 if size != intent.size_bytes:
                     raise InvalidObjectContentError("size_mismatch")
                 if digest.digest() != intent.sha256:
                     raise InvalidObjectContentError("checksum_mismatch")
                 if _detect_media_type(header) != intent.media_type:
                     raise InvalidObjectContentError("media_type_mismatch")
-                if avatar is not None:
-                    _verify_avatar(avatar, intent.media_type)
+                if buffer is not None and avatar:
+                    _verify_avatar(buffer, intent.media_type)
+                return buffer.getvalue() if capture and buffer is not None else None
         except ClientError as error:
             if error.response["Error"]["Code"] == "NoSuchKey":
                 raise StorageError("object_not_uploaded") from error
@@ -144,14 +165,39 @@ class MinioBlobs:
         except BotoCoreError as error:
             raise StorageError("backend_unavailable") from error
 
-    def sign_download(self, stored: StoredObject, expires_in: int) -> str:
+    def put_variant(
+        self, stored: StoredObject, variant: Variant, content: bytes
+    ) -> None:
+        if variant is Variant.ORIGINAL:
+            raise StorageError("variant_unavailable")
+        try:
+            self._writer.put_object(
+                Bucket=self._bucket,
+                Key=stored.variant_key(variant),
+                Body=content,
+                ContentType=VARIANT_TYPE,
+                CacheControl="private, no-store",
+                IfNoneMatch="*",
+            )
+        except ClientError as error:
+            # После сбоя между PUT и публикацией в БД файл уже может существовать.
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise StorageError("backend_unavailable") from error
+        except BotoCoreError as error:
+            raise StorageError("backend_unavailable") from error
+
+    def sign_download(
+        self, stored: StoredObject, expires_in: int, variant: Variant = Variant.ORIGINAL
+    ) -> str:
         try:
             return self._download_signer.generate_presigned_url(
                 "get_object",
                 Params={
                     "Bucket": self._bucket,
-                    "Key": stored.key,
-                    "ResponseContentType": stored.intent.media_type,
+                    "Key": stored.variant_key(variant),
+                    "ResponseContentType": stored.intent.media_type
+                    if variant is Variant.ORIGINAL
+                    else VARIANT_TYPE,
                     "ResponseContentDisposition": "attachment",
                     "ResponseCacheControl": "private, no-store",
                 },
@@ -162,6 +208,11 @@ class MinioBlobs:
 
     def delete(self, stored: StoredObject) -> None:
         try:
+            if stored.variants is not None:
+                for variant in VARIANT_SIZES:
+                    self._writer.delete_object(
+                        Bucket=self._bucket, Key=stored.variant_key(variant)
+                    )
             self._writer.delete_object(Bucket=self._bucket, Key=stored.key)
         except (BotoCoreError, ClientError) as error:
             raise StorageError("backend_unavailable") from error
