@@ -37,7 +37,8 @@ def _poster(clip: bytes, directory: Path) -> bytes:
     scale = (
         f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease"
     )
-    subprocess.run(
+    # Argument vector is fixed; untrusted clip bytes stay in the private file only.
+    subprocess.run(  # nosemgrep
         [
             _ffmpeg(),
             "-nostdin",
@@ -92,7 +93,8 @@ class MediaRenderer:
                 image_format = IMAGE_FORMATS.get(media_type)
                 if image_format is None:
                     raise StorageError("variant_unavailable")
-                subprocess.run(
+                # Fixed decoder path and enum sizes; image bytes arrive on stdin.
+                subprocess.run(  # nosemgrep
                     [
                         sys.executable,
                         "-I",
