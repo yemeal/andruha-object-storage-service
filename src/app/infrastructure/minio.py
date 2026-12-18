@@ -11,6 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image, UnidentifiedImageError
 
 from app.application.services.storage import SignedUpload
+from app.application.services.variants import PreparedVariants
 from app.core.storage import StorageSettings
 from app.domain.storage import (
     VARIANT_SIZES,
@@ -21,6 +22,7 @@ from app.domain.storage import (
     StoredObject,
     Variant,
 )
+from app.infrastructure.media import MediaRenderer
 
 CHUNK_BYTES = 64 * 1024
 MAX_AVATAR_SIDE = 4096
@@ -112,12 +114,17 @@ class MinioBlobs:
             },
         )
 
-    def inspect(self, stored: StoredObject) -> bytes | None:
-        if stored.intent.needs_variants and self._buffers.acquire(blocking=False):
-            try:
-                return self.read_original(stored)
-            finally:
-                self._buffers.release()
+    def inspect(self, stored: StoredObject) -> bytes | PreparedVariants | None:
+        if stored.intent.needs_variants:
+            # Не держим оригиналы в памяти вне ограниченного числа декодеров.
+            with self._buffers:
+                source = self.read_original(stored)
+                try:
+                    return MediaRenderer().prepare(source, stored.intent.media_type)
+                except StorageError:
+                    # Отказ или медленное декодирование не блокирует отправку файла.
+                    # Фоновый worker продолжит существующий процесс генерации.
+                    return source
         return self._inspect(stored, capture=False)
 
     def read_original(self, stored: StoredObject) -> bytes:
