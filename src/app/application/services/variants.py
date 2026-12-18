@@ -20,6 +20,18 @@ class VariantJob:
     attempt: int
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedVariants:
+    """Готовые обложки, полученные при финализации из проверенного оригинала."""
+
+    micro_preview: bytes | None
+    contents: dict[Variant, bytes]
+
+    @property
+    def size_bytes(self) -> int:
+        return len(self.micro_preview or b"") + sum(map(len, self.contents.values()))
+
+
 class VariantRepository(Protocol):
     def claim_variant(self, now: datetime, lease: timedelta) -> VariantJob | None: ...
 
@@ -55,20 +67,29 @@ class VariantWorker:
         self._renderer = renderer
         self._clock = clock
         self._lock = Lock()
-        self._sources: dict[UUID, bytes] = {}
+        self._sources: dict[UUID, bytes | PreparedVariants] = {}
         self.wakeup = Event()
 
-    def notify(self, object_id: UUID, source: bytes | None = None) -> None:
+    def notify(
+        self, object_id: UUID, source: bytes | PreparedVariants | None = None
+    ) -> None:
+        self.stage(object_id, source)
+        self.wakeup.set()
+
+    def stage(self, object_id: UUID, source: bytes | PreparedVariants | None) -> None:
         # Только оптимизация чтения. После перезапуска задание восстановится из БД.
         if source is not None:
+            size = _size(source)
             with self._lock:
+                self._sources.pop(object_id, None)
                 while len(self._sources) >= 64 or (
-                    sum(map(len, self._sources.values())) + len(source)
+                    self._sources
+                    and sum(map(_size, self._sources.values())) + size
                     > MAX_STAGED_BYTES
                 ):
                     self._sources.pop(next(iter(self._sources)))
-                self._sources[object_id] = source
-        self.wakeup.set()
+                if size <= MAX_STAGED_BYTES:
+                    self._sources[object_id] = source
 
     def process_one(self) -> bool:
         job = self._repository.claim_variant(self._clock(), LEASE)
@@ -81,11 +102,14 @@ class VariantWorker:
             self._repository.fail_variant(job, None)
             return True
         try:
-            if source is None:
-                source = self._blobs.read_original(stored)
-            outputs = self._renderer.render(
-                source, stored.intent.media_type, stored.variants.missing
-            )
+            if isinstance(source, PreparedVariants):
+                outputs = source.contents
+            else:
+                if source is None:
+                    source = self._blobs.read_original(stored)
+                outputs = self._renderer.render(
+                    source, stored.intent.media_type, stored.variants.missing
+                )
             for variant in stored.variants.missing:
                 self._blobs.put_variant(stored, variant, outputs[variant])
                 self._repository.publish_variant(job, variant)
@@ -95,3 +119,7 @@ class VariantWorker:
                 retry_at = self._clock() + timedelta(seconds=2**job.attempt)
             self._repository.fail_variant(job, retry_at)
         return True
+
+
+def _size(source: bytes | PreparedVariants) -> int:
+    return source.size_bytes if isinstance(source, PreparedVariants) else len(source)

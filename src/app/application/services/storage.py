@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID, uuid7
 
-from app.application.services.variants import VariantWorker
+from app.application.services.variants import PreparedVariants, VariantWorker
 from app.domain.storage import (
     InvalidObjectContentError,
     ObjectStatus,
@@ -35,7 +35,12 @@ class ObjectRepository(Protocol):
     ) -> StoredObject: ...
 
     def record_inspection(
-        self, object_id: UUID, now: datetime, rejection: str | None
+        self,
+        object_id: UUID,
+        now: datetime,
+        rejection: str | None,
+        *,
+        micro_preview: bytes | None = None,
     ) -> StoredObject: ...
 
     def lookup(self, ids: tuple[UUID, ...]) -> dict[UUID, StoredObject]: ...
@@ -58,7 +63,7 @@ class SignedUpload:
 class ObjectBlobs(Protocol):
     def sign_upload(self, stored: StoredObject, expires_in: int) -> SignedUpload: ...
 
-    def inspect(self, stored: StoredObject) -> bytes | None: ...
+    def inspect(self, stored: StoredObject) -> bytes | PreparedVariants | None: ...
 
     def sign_download(
         self, stored: StoredObject, expires_in: int, variant: Variant
@@ -142,15 +147,27 @@ class ObjectStorage:
                 source = self._blobs.inspect(stored)
             except InvalidObjectContentError as error:
                 rejection = str(error)
-            stored = self._repository.record_inspection(
-                object_id, self._clock(), rejection
-            )
+            if self._variants is not None and source is not None:
+                # Worker может забрать задание сразу после commit. Сначала
+                # оставляем комплект в ограниченном буфере, затем публикуем ready.
+                self._variants.stage(object_id, source)
+            if isinstance(source, PreparedVariants) and source.micro_preview:
+                stored = self._repository.record_inspection(
+                    object_id,
+                    self._clock(),
+                    rejection,
+                    micro_preview=source.micro_preview,
+                )
+            else:
+                stored = self._repository.record_inspection(
+                    object_id, self._clock(), rejection
+                )
             if (
                 self._variants is not None
                 and stored.status is ObjectStatus.READY
                 and stored.intent.needs_variants
             ):
-                self._variants.notify(object_id, source)
+                self._variants.notify(object_id)
         if stored.status is ObjectStatus.READY:
             return stored
         if stored.rejection is not None:

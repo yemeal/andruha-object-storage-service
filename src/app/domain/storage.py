@@ -154,6 +154,7 @@ class StoredObject:
     upload_expires_at: datetime
     rejection: str | None = None
     variants: MediaVariants | None = None
+    micro_preview: bytes | None = None
 
     @property
     def key(self) -> str:

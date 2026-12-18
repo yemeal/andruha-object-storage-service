@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 
 from imageio_ffmpeg import get_ffmpeg_exe
 
+from app.application.services.variants import PreparedVariants
 from app.domain.storage import VARIANT_SIZES, StorageError, Variant
-from app.infrastructure.decode_image import MAX_PIXELS
+from app.infrastructure.decode_image import MAX_PIXELS, MICRO_PREVIEW_SIZE
 
 IMAGE_FORMATS = {
     "image/jpeg": "JPEG",
@@ -30,7 +31,7 @@ def _ffmpeg() -> str:
         raise StorageError("backend_unavailable") from error
 
 
-def _poster(clip: bytes, directory: Path) -> bytes:
+def _poster(clip: bytes, directory: Path, timeout: int) -> bytes:
     # MP4 может содержать индекс в конце, поэтому нужен файл с произвольным доступом.
     (directory / "source.mp4").write_bytes(clip)
     side = VARIANT_SIZES[Variant.PREVIEW]
@@ -70,7 +71,7 @@ def _poster(clip: bytes, directory: Path) -> bytes:
         ],
         cwd=directory,
         env=DECODER_ENV,
-        timeout=12,
+        timeout=timeout,
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -85,10 +86,28 @@ class MediaRenderer:
     def render(
         self, original: bytes, media_type: str, missing: tuple[Variant, ...]
     ) -> dict[Variant, bytes]:
+        outputs = self._render_sizes(
+            original, media_type, tuple(VARIANT_SIZES[item] for item in missing), 12
+        )
+        return {item: outputs[VARIANT_SIZES[item]] for item in missing}
+
+    def prepare(self, original: bytes, media_type: str) -> PreparedVariants:
+        """Один декодер для трёх размеров с ограниченным временем финализации."""
+        outputs = self._render_sizes(
+            original, media_type, (*VARIANT_SIZES.values(), MICRO_PREVIEW_SIZE), 3
+        )
+        return PreparedVariants(
+            outputs.get(MICRO_PREVIEW_SIZE),
+            {item: outputs[size] for item, size in VARIANT_SIZES.items()},
+        )
+
+    def _render_sizes(
+        self, original: bytes, media_type: str, sizes: tuple[int, ...], timeout: int
+    ) -> dict[int, bytes]:
         try:
             with TemporaryDirectory() as directory:
                 if media_type == "video/mp4":
-                    original = _poster(original, Path(directory))
+                    original = _poster(original, Path(directory), timeout)
                     media_type = "image/png"
                 image_format = IMAGE_FORMATS.get(media_type)
                 if image_format is None:
@@ -100,20 +119,26 @@ class MediaRenderer:
                         "-I",
                         str(DECODER),
                         image_format,
-                        *(str(VARIANT_SIZES[item]) for item in missing),
+                        *(str(size) for size in sizes),
                     ],
                     cwd=directory,
                     env=DECODER_ENV,
                     input=original,
-                    timeout=12,
+                    timeout=timeout,
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                return {
-                    item: (Path(directory) / f"{VARIANT_SIZES[item]}.webp").read_bytes()
-                    for item in missing
+                outputs = {
+                    size: path.read_bytes()
+                    for size in sizes
+                    if (path := Path(directory) / f"{size}.webp").is_file()
                 }
+                if any(
+                    size not in outputs for size in sizes if size != MICRO_PREVIEW_SIZE
+                ):
+                    raise StorageError("variant_unavailable")
+                return outputs
         except subprocess.SubprocessError as error:
             raise StorageError("variant_unavailable") from error
         except OSError as error:
