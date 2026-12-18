@@ -1,0 +1,2 @@
+# Idempotency UUID fixture in the upload authorization test.
+77b96c51911c7e0d4d4dbc2078f0e835c28983f3:tests/integration/test_upload_ticket_auth.py:generic-api-key:10
