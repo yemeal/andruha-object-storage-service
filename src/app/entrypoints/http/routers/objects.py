@@ -1,5 +1,6 @@
 """Публичные билеты владельца и внутренняя проверка ссылок Messages."""
 
+import base64
 import hmac
 from datetime import datetime
 from typing import Annotated, Literal, Self
@@ -112,6 +113,9 @@ class ObjectDescriptor(BaseModel):
     sha256Base64: str
     fileName: str | None = Field(default=None, exclude_if=lambda value: value is None)
     asFile: bool = Field(default=False, exclude_if=lambda value: not value)
+    microPreview: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_stored(cls, stored: StoredObject) -> Self:
@@ -123,6 +127,9 @@ class ObjectDescriptor(BaseModel):
             sha256Base64=intent.sha256_base64,
             fileName=intent.file_name,
             asFile=intent.as_file,
+            microPreview=base64.b64encode(stored.micro_preview).decode("ascii")
+            if stored.micro_preview
+            else None,
         )
 
 

@@ -26,7 +26,7 @@ from app.domain.storage import (
 
 OBJECT_COLUMNS = (
     "object_id, owner_id, purpose, media_type, size_bytes, sha256, status, "
-    "created_at, upload_expires_at, rejection, file_name, as_file"
+    "created_at, upload_expires_at, rejection, file_name, as_file, micro_preview"
 )
 VARIANT_COLUMNS = "thumbnail, preview, failed, attempts"
 
@@ -65,7 +65,9 @@ class PostgresObjects:
     def ready(self) -> bool:
         try:
             with self._connect() as conn:
-                conn.execute("SELECT file_name, as_file FROM stored_objects LIMIT 0")
+                conn.execute(
+                    "SELECT file_name, as_file, micro_preview FROM stored_objects LIMIT 0"
+                )
                 conn.execute("SELECT thumbnail, preview FROM media_variants LIMIT 0")
                 return True
         except psycopg.Error:
@@ -156,7 +158,12 @@ class PostgresObjects:
             return row.object()
 
     def record_inspection(
-        self, object_id: UUID, now: datetime, rejection: str | None
+        self,
+        object_id: UUID,
+        now: datetime,
+        rejection: str | None,
+        *,
+        micro_preview: bytes | None = None,
     ) -> StoredObject:
         status = ObjectStatus.READY if rejection is None else ObjectStatus.REJECTED
         with (
@@ -164,10 +171,10 @@ class PostgresObjects:
             conn.cursor(row_factory=class_row(_Row)) as cursor,
         ):
             cursor.execute(
-                "UPDATE stored_objects SET status = %s, rejection = %s "
+                "UPDATE stored_objects SET status = %s, rejection = %s, micro_preview = %s "
                 "WHERE object_id = %s AND status = 'pending' AND upload_expires_at > %s "
                 f"RETURNING {OBJECT_COLUMNS}",
-                (status.value, rejection, object_id, now),
+                (status.value, rejection, micro_preview, object_id, now),
             )
             row = cursor.fetchone()
             if row is not None:
@@ -295,6 +302,7 @@ class _Row:
     rejection: str | None
     file_name: str | None
     as_file: bool
+    micro_preview: bytes | None = None
     thumbnail: bool | None = None
     preview: bool | None = None
     failed: bool | None = None
@@ -324,4 +332,5 @@ class _Row:
             self.upload_expires_at,
             self.rejection,
             variants,
+            self.micro_preview,
         )
