@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+from app.application.services.banners import ProfileBannerStorage
 from app.application.services.storage import ObjectStorage
 from app.application.services.variants import VariantWorker
 from app.core.storage import StorageSettings
@@ -34,6 +35,14 @@ class StorageRuntime:
             cleanup_grace=timedelta(seconds=settings.cleanup_grace_seconds),
             download_ttl=timedelta(seconds=settings.download_ttl_seconds),
             variants=self.variants,
+        )
+        self.banners = ProfileBannerStorage(
+            self._repository,
+            self._blobs,
+            lambda: datetime.now(UTC),
+            upload_ttl=timedelta(seconds=settings.upload_ttl_seconds),
+            hourly_limit=settings.uploads_per_hour,
+            cleanup_grace=timedelta(seconds=settings.cleanup_grace_seconds),
         )
 
     def ready(self) -> bool:

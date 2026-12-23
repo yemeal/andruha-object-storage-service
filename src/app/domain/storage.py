@@ -19,6 +19,8 @@ ATTACHMENT_TYPES = AVATAR_TYPES | {
 }
 AVATAR_MAX_BYTES = 5 * MIB
 ATTACHMENT_MAX_BYTES = 25 * MIB
+BANNER_SOURCE_TYPES = AVATAR_TYPES | {"image/gif"}
+BANNER_SOURCE_MAX_BYTES = 13_107_200
 MAX_FILE_NAME_LENGTH = 255
 INVALID_FILE_NAME = re.compile(r"[/\\\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -34,6 +36,8 @@ class InvalidObjectContentError(StorageError):
 class Purpose(StrEnum):
     AVATAR = "avatar"
     ATTACHMENT = "message_attachment"
+    PROFILE_BANNER_SOURCE = "profile_banner_source"
+    PROFILE_BANNER = "profile_banner"
 
 
 class ObjectStatus(StrEnum):
@@ -91,7 +95,7 @@ class UploadIntent:
     as_file: bool = False
 
     def __post_init__(self) -> None:
-        if self.purpose is Purpose.AVATAR and (
+        if self.purpose is not Purpose.ATTACHMENT and (
             self.file_name is not None or self.as_file
         ):
             raise StorageError("invalid_attachment_options")
@@ -112,13 +116,19 @@ class UploadIntent:
         *,
         file_name: str | None = None,
         as_file: bool = False,
+        banner_source_max_bytes: int = BANNER_SOURCE_MAX_BYTES,
     ) -> UploadIntent:
         media_type = media_type.strip().lower()
-        max_bytes, allowed = (
-            (AVATAR_MAX_BYTES, AVATAR_TYPES)
-            if purpose is Purpose.AVATAR
-            else (ATTACHMENT_MAX_BYTES, ATTACHMENT_TYPES)
-        )
+        if purpose is Purpose.PROFILE_BANNER:
+            raise StorageError("media_type_not_allowed")
+        max_bytes, allowed = {
+            Purpose.AVATAR: (AVATAR_MAX_BYTES, AVATAR_TYPES),
+            Purpose.ATTACHMENT: (ATTACHMENT_MAX_BYTES, ATTACHMENT_TYPES),
+            Purpose.PROFILE_BANNER_SOURCE: (
+                banner_source_max_bytes,
+                BANNER_SOURCE_TYPES,
+            ),
+        }[purpose]
         if not 0 < size <= max_bytes:
             raise StorageError("size_out_of_range")
         if media_type not in allowed:
