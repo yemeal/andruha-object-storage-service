@@ -11,8 +11,10 @@ from psycopg import Connection
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import class_row
 
+from app.application.services.banners import BannerReservation
 from app.application.services.variants import VariantJob
 from app.core.storage import PostgresStorageSettings
+from app.domain.banners import BannerCrop
 from app.domain.storage import (
     VARIANT_VERSION,
     MediaVariants,
@@ -69,6 +71,9 @@ class PostgresObjects:
                     "SELECT file_name, as_file, micro_preview FROM stored_objects LIMIT 0"
                 )
                 conn.execute("SELECT thumbnail, preview FROM media_variants LIMIT 0")
+                conn.execute(
+                    "SELECT source_id, banner_id, poster_id FROM profile_banner_crops LIMIT 0"
+                )
                 return True
         except psycopg.Error:
             return False
@@ -203,6 +208,133 @@ class PostgresObjects:
                 (VARIANT_VERSION, list(ids)),
             )
             return {row.object_id: row.object() for row in cursor.fetchall()}
+
+    def _find_banner_crop(
+        self, conn: Connection[tuple], owner: UUID, request: UUID, *, lock: bool = False
+    ) -> BannerReservation | None:
+        binding = conn.execute(
+            "SELECT source_id, banner_id, poster_id, crop_x, crop_y, crop_width, crop_height "
+            "FROM profile_banner_crops WHERE owner_id=%s AND request_id=%s"
+            + (" FOR UPDATE" if lock else ""),
+            (owner, request),
+        ).fetchone()
+        if binding is None:
+            return None
+        source_id, banner_id, poster_id, x, y, width, height = binding
+        with conn.cursor(row_factory=class_row(_Row)) as cursor:
+            cursor.execute(
+                f"SELECT {OBJECT_COLUMNS} FROM stored_objects WHERE object_id = ANY(%s) ORDER BY object_id"
+                + (" FOR UPDATE" if lock else ""),
+                ([banner_id, poster_id],),
+            )
+            objects = {row.object_id: row.object() for row in cursor.fetchall()}
+        if banner_id not in objects or poster_id not in objects:
+            raise StorageError("backend_unavailable")
+        return BannerReservation(
+            source_id,
+            BannerCrop(x, y, width, height),
+            objects[banner_id],
+            objects[poster_id],
+        )
+
+    def find_banner_crop(self, owner: UUID, request: UUID) -> BannerReservation | None:
+        with self._transaction() as conn:
+            return self._find_banner_crop(conn, owner, request)
+
+    def reserve_banner_crop(
+        self,
+        owner: UUID,
+        request: UUID,
+        candidate: BannerReservation,
+        hourly_limit: int,
+        cleanup_grace: timedelta,
+    ) -> BannerReservation:
+        with self._transaction() as conn:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(owner),)
+            )
+            existing = self._find_banner_crop(conn, owner, request)
+            if existing is not None:
+                return existing
+            count = conn.execute(
+                "SELECT count(*) FROM stored_objects WHERE owner_id=%s AND created_at>%s",
+                (owner, candidate.banner.created_at - timedelta(hours=1)),
+            ).fetchone()
+            if count is None or count[0] + 2 > hourly_limit:
+                raise StorageError("upload_limit_reached")
+            for stored in (candidate.banner, candidate.poster):
+                conn.execute(
+                    "INSERT INTO stored_objects (object_id,owner_id,upload_request_id,purpose,media_type,size_bytes,sha256,status,created_at,upload_expires_at,cleanup_after,file_name,as_file) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,false)",
+                    (
+                        stored.object_id,
+                        owner,
+                        stored.object_id,
+                        stored.intent.purpose.value,
+                        stored.intent.media_type,
+                        stored.intent.size_bytes,
+                        stored.intent.sha256,
+                        stored.status.value,
+                        stored.created_at,
+                        stored.upload_expires_at,
+                        stored.upload_expires_at + cleanup_grace,
+                    ),
+                )
+            crop = candidate.crop
+            conn.execute(
+                "INSERT INTO profile_banner_crops(owner_id,request_id,source_id,banner_id,poster_id,crop_x,crop_y,crop_width,crop_height) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    owner,
+                    request,
+                    candidate.source_id,
+                    candidate.banner.object_id,
+                    candidate.poster.object_id,
+                    crop.x,
+                    crop.y,
+                    crop.width,
+                    crop.height,
+                ),
+            )
+            return candidate
+
+    def complete_banner_crop(
+        self, owner: UUID, request: UUID, now: datetime
+    ) -> BannerReservation:
+        with self._transaction() as conn:
+            existing = self._find_banner_crop(conn, owner, request, lock=True)
+            if existing is None:
+                raise StorageError("object_not_found")
+            if existing.ready:
+                return existing
+            if any(
+                stored.status is not ObjectStatus.PENDING
+                or stored.upload_expires_at <= now
+                for stored in (existing.banner, existing.poster)
+            ):
+                return existing
+            conn.execute(
+                "UPDATE stored_objects SET status='ready' WHERE object_id=ANY(%s)",
+                ([existing.banner.object_id, existing.poster.object_id],),
+            )
+            result = self._find_banner_crop(conn, owner, request)
+            if result is None:
+                raise StorageError("backend_unavailable")
+            return result
+
+    def validate_banner_crop(
+        self, owner: UUID, source_id: UUID, object_id: UUID, poster_id: UUID
+    ) -> BannerCrop | None:
+        with self._transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT c.crop_x, c.crop_y, c.crop_width, c.crop_height FROM profile_banner_crops c
+                JOIN stored_objects s ON s.object_id=c.source_id AND s.owner_id=c.owner_id AND s.status='ready' AND s.purpose='profile_banner_source'
+                JOIN stored_objects b ON b.object_id=c.banner_id AND b.owner_id=c.owner_id AND b.status='ready' AND b.purpose='profile_banner'
+                JOIN stored_objects p ON p.object_id=c.poster_id AND p.owner_id=c.owner_id AND p.status='ready' AND p.purpose='profile_banner'
+                WHERE c.owner_id=%s AND c.source_id=%s AND c.banner_id=%s AND c.poster_id=%s
+            """,
+                (owner, source_id, object_id, poster_id),
+            ).fetchone()
+            return BannerCrop(*row) if row is not None else None
 
     def enqueue_variant(self, object_id: UUID, now: datetime) -> None:
         with self._transaction() as conn:

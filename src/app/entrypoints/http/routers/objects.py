@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from app.domain.banners import BannerCrop
 from app.domain.storage import (
     MAX_FILE_NAME_LENGTH,
     ObjectStatus,
@@ -42,6 +43,9 @@ _ERROR_STATUS = {
     "media_type_mismatch": 422,
     "checksum_mismatch": 422,
     "avatar_dimensions_out_of_range": 422,
+    "banner_dimensions_out_of_range": 422,
+    "banner_animation_out_of_range": 422,
+    "banner_crop_invalid": 422,
     "upload_limit_reached": 429,
     "variant_pending": 409,
     "variant_unavailable": 422,
@@ -159,6 +163,30 @@ class DownloadResponse(BaseModel):
     expiresAt: datetime
 
 
+class BannerCropRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    width: float = Field(gt=0, le=1)
+    height: float = Field(gt=0, le=1)
+
+
+class BannerCropResponse(BaseModel):
+    objectId: UUID
+    posterId: UUID
+    sourceObjectId: UUID
+
+
+class ValidateProfileBannerRequest(BannerCropResponse):
+    model_config = ConfigDict(extra="forbid")
+    ownerId: UUID
+
+
+class ValidateProfileBannerResponse(BaseModel):
+    ready: Literal[True] = True
+    crop: BannerCrop
+
+
 Actor = Annotated[UUID, Depends(access_actor)]
 Runtime = Annotated[StorageRuntime, Depends(get_runtime)]
 
@@ -179,6 +207,7 @@ def create_upload(
         body.sha256_base64,
         file_name=body.file_name,
         as_file=body.as_file,
+        banner_source_max_bytes=runtime.settings.banner_limits.max_bytes,
     )
     ticket = runtime.storage.create_upload(owner, request_id, intent)
     return UploadResponse(
@@ -207,6 +236,29 @@ def finalize_upload(
     )
 
 
+@router.post("/{object_id}/profile-banner/crop")
+def crop_profile_banner(
+    object_id: UUID,
+    body: BannerCropRequest,
+    request_id: IdempotencyKey,
+    owner: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> BannerCropResponse:
+    response.headers["Cache-Control"] = "no-store"
+    result = runtime.banners.crop(
+        owner,
+        object_id,
+        request_id,
+        BannerCrop(body.x, body.y, body.width, body.height),
+    )
+    return BannerCropResponse(
+        objectId=result.object_id,
+        posterId=result.poster_id,
+        sourceObjectId=result.source_object_id,
+    )
+
+
 def authorize_service(
     runtime: Runtime,
     token: Annotated[str | None, Header(alias="X-Service-Token")] = None,
@@ -227,6 +279,16 @@ def validate_use(
             body.owner_id, body.purpose, body.ids
         )
     )
+
+
+@internal.post("/validate-profile-banner", dependencies=[Depends(authorize_service)])
+def validate_profile_banner(
+    body: ValidateProfileBannerRequest, runtime: Runtime
+) -> ValidateProfileBannerResponse:
+    crop = runtime.banners.validate(
+        body.ownerId, body.sourceObjectId, body.objectId, body.posterId
+    )
+    return ValidateProfileBannerResponse(crop=crop)
 
 
 @internal.post(
