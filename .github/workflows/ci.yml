@@ -218,7 +218,17 @@ jobs:
       - name: Export runtime dependency graph
         run: uv export --no-dev --format requirements-txt --output-file "${RUNNER_TEMP}/requirements-runtime.txt"
       - name: Audit runtime dependencies
-        run: uv run pip-audit --requirement "${RUNNER_TEMP}/requirements-runtime.txt" --progress-spinner off
+        # Temporary exception for CVE-2026-137940 (Pillow 13.0.0).
+        # The vulnerable ImageMath operations are not used; image decoders
+        # allow only JPEG/PNG/WebP/GIF. Remove after Pillow 13.1.0 is released.
+        # Expire automatically on 2027-01-06 UTC; every other finding still fails CI.
+        run: |
+          args=()
+          if [[ "$(date -u +%Y%m%d)" -lt 20270106 ]]; then
+            echo "::warning::Temporary Pillow CVE-2026-137940 exception until 2027-01-06 UTC"
+            args+=(--ignore-vuln CVE-2026-137940)
+          fi
+          uv run pip-audit --requirement "${RUNNER_TEMP}/requirements-runtime.txt" --progress-spinner off "${args[@]}"
 
   secret-scan:
     name: Secret scan

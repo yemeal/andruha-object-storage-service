@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from app.domain.banners import BannerLimits
+
 UPLOAD_TTL_SECONDS = 600
 DOWNLOAD_TTL_SECONDS = 300
 
@@ -52,6 +54,7 @@ class StorageSettings:
     read_access_key: str | None = field(default=None, repr=False)
     read_secret_key: str | None = field(default=None, repr=False)
     create_bucket: bool = True
+    banner_limits: BannerLimits = field(default_factory=BannerLimits)
 
     def __post_init__(self) -> None:
         if bool(self.read_access_key) != bool(self.read_secret_key):
@@ -96,6 +99,25 @@ class StorageSettings:
             ),
             initialize=os.getenv("OBJECT_STORAGE_INITIALIZE", "false").lower()
             == "true",
+            banner_limits=BannerLimits(
+                max_bytes=_seconds(
+                    "OBJECT_STORAGE_BANNER_MAX_BYTES", BannerLimits().max_bytes
+                ),
+                max_side=_seconds(
+                    "OBJECT_STORAGE_BANNER_MAX_SIDE", BannerLimits().max_side
+                ),
+                max_frames=_seconds(
+                    "OBJECT_STORAGE_BANNER_MAX_FRAMES", BannerLimits().max_frames
+                ),
+                max_duration_ms=_seconds(
+                    "OBJECT_STORAGE_BANNER_MAX_DURATION_MS",
+                    BannerLimits().max_duration_ms,
+                ),
+                max_total_pixels=_seconds(
+                    "OBJECT_STORAGE_BANNER_MAX_TOTAL_PIXELS",
+                    BannerLimits().max_total_pixels,
+                ),
+            ),
         )
 
 

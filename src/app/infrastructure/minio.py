@@ -10,9 +10,11 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image, UnidentifiedImageError
 
+from app.application.services.banners import RenderedBanner
 from app.application.services.storage import SignedUpload
 from app.application.services.variants import PreparedVariants
 from app.core.storage import StorageSettings
+from app.domain.banners import BannerCrop
 from app.domain.storage import (
     VARIANT_SIZES,
     VARIANT_TYPE,
@@ -22,6 +24,7 @@ from app.domain.storage import (
     StoredObject,
     Variant,
 )
+from app.infrastructure.banners import BannerRenderer
 from app.infrastructure.media import MediaRenderer
 
 CHUNK_BYTES = 64 * 1024
@@ -67,6 +70,7 @@ class MinioBlobs:
             )
         self._bucket = settings.bucket
         self._buffers = BoundedSemaphore(2)
+        self._banner_renderer = BannerRenderer(settings.banner_limits)
 
     def initialize(self) -> None:
         try:
@@ -115,6 +119,12 @@ class MinioBlobs:
         )
 
     def inspect(self, stored: StoredObject) -> bytes | PreparedVariants | None:
+        if stored.intent.purpose is Purpose.PROFILE_BANNER_SOURCE:
+            with self._buffers:
+                self._banner_renderer.verify(
+                    self.read_original(stored), stored.intent.media_type
+                )
+            return None
         if stored.intent.needs_variants:
             # Не держим оригиналы в памяти вне ограниченного числа декодеров.
             with self._buffers:
@@ -126,6 +136,35 @@ class MinioBlobs:
                     # Фоновый worker продолжит существующий процесс генерации.
                     return source
         return self._inspect(stored, capture=False)
+
+    def render_banner(self, stored: StoredObject, crop: BannerCrop) -> RenderedBanner:
+        with self._buffers:
+            return self._banner_renderer.crop(
+                self.read_original(stored), stored.intent.media_type, crop
+            )
+
+    def put_banner(self, stored: StoredObject, content: bytes) -> None:
+        if (
+            stored.intent.purpose is not Purpose.PROFILE_BANNER
+            or len(content) != stored.intent.size_bytes
+            or hashlib.sha256(content).digest() != stored.intent.sha256
+        ):
+            raise StorageError("backend_unavailable")
+        try:
+            self._writer.put_object(
+                Bucket=self._bucket,
+                Key=stored.key,
+                Body=content,
+                ContentType=stored.intent.media_type,
+                CacheControl="private, no-store",
+                IfNoneMatch="*",
+            )
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise StorageError("backend_unavailable") from error
+            self.read_original(stored)
+        except BotoCoreError as error:
+            raise StorageError("backend_unavailable") from error
 
     def read_original(self, stored: StoredObject) -> bytes:
         content = self._inspect(stored, capture=True)

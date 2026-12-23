@@ -137,6 +137,8 @@ class ObjectStorage:
         self, owner_id: UUID, object_id: UUID, request_id: UUID
     ) -> StoredObject:
         stored = self._repository.begin_finalization(owner_id, object_id, request_id)
+        if stored.intent.purpose is Purpose.PROFILE_BANNER:
+            raise StorageError("object_not_found")
         if (
             stored.status is ObjectStatus.PENDING
             and stored.upload_expires_at > self._clock()
