@@ -137,9 +137,13 @@ class ProfileBannerStorage:
                 now + self._upload_ttl,
             )
 
-        proposed = BannerReservation(
-            source_id, crop, candidate(rendered.content), candidate(rendered.poster)
+        banner = candidate(rendered.content)
+        poster = (
+            banner
+            if rendered.content == rendered.poster
+            else candidate(rendered.poster)
         )
+        proposed = BannerReservation(source_id, crop, banner, poster)
         reserved = self._repository.reserve_banner_crop(
             owner, request, proposed, self._hourly_limit, self._cleanup_grace
         )
@@ -157,7 +161,8 @@ class ProfileBannerStorage:
         ):
             raise StorageError("upload_expired")
         self._blobs.put_banner(reserved.banner, rendered.content)
-        self._blobs.put_banner(reserved.poster, rendered.poster)
+        if reserved.poster.object_id != reserved.banner.object_id:
+            self._blobs.put_banner(reserved.poster, rendered.poster)
         completed = self._repository.complete_banner_crop(owner, request, self._clock())
         if not completed.ready:
             raise StorageError("upload_expired")

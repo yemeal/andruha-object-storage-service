@@ -260,9 +260,12 @@ class PostgresObjects:
                 "SELECT count(*) FROM stored_objects WHERE owner_id=%s AND created_at>%s",
                 (owner, candidate.banner.created_at - timedelta(hours=1)),
             ).fetchone()
-            if count is None or count[0] + 2 > hourly_limit:
+            outputs = {
+                item.object_id: item for item in (candidate.banner, candidate.poster)
+            }
+            if count is None or count[0] + len(outputs) > hourly_limit:
                 raise StorageError("upload_limit_reached")
-            for stored in (candidate.banner, candidate.poster):
+            for stored in outputs.values():
                 conn.execute(
                     "INSERT INTO stored_objects (object_id,owner_id,upload_request_id,purpose,media_type,size_bytes,sha256,status,created_at,upload_expires_at,cleanup_after,file_name,as_file) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,false)",
                     (
