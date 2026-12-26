@@ -399,7 +399,7 @@ def test_storage_bootstrap_records_an_alembic_revision(http_storage, storage_sta
             "SELECT version_num FROM alembic_version"
         ).fetchall()
 
-    assert revisions == [("0005_profile_banners",)]
+    assert revisions == [("0006_attachment_references",)]
 
 
 def test_attachment_name_and_display_mode_survive_upload(http_storage, storage_stack):

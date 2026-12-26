@@ -45,6 +45,18 @@ class ObjectRepository(Protocol):
 
     def lookup(self, ids: tuple[UUID, ...]) -> dict[UUID, StoredObject]: ...
 
+    def retain_attachments(
+        self, owner_id: UUID, ids: tuple[UUID, ...], client_message_id: UUID | None
+    ) -> dict[UUID, StoredObject]: ...
+
+    def release_attachments(
+        self,
+        owner_id: UUID,
+        ids: tuple[UUID, ...],
+        client_message_id: UUID,
+        now: datetime,
+    ) -> None: ...
+
     def enqueue_variant(self, object_id: UUID, now: datetime) -> None: ...
 
     def claim_cleanup(
@@ -181,12 +193,26 @@ class ObjectStorage:
         owner_id: UUID,
         purpose: Purpose,
         ids: tuple[UUID, ...],
+        client_message_id: UUID | None = None,
     ) -> tuple[StoredObject, ...]:
-        found = self._repository.lookup(ids)
+        if purpose is Purpose.ATTACHMENT:
+            found = self._repository.retain_attachments(
+                owner_id, ids, client_message_id
+            )
+        else:
+            found = self._repository.lookup(ids)
         ordered = tuple(_ready_object(found, object_id, purpose) for object_id in ids)
         if any(stored.owner_id != owner_id for stored in ordered):
             raise StorageError("object_not_found")
         return ordered
+
+    def release_use(
+        self, owner_id: UUID, ids: tuple[UUID, ...], client_message_id: UUID
+    ) -> None:
+        """Освобождает вложения подтверждённого удаления сообщения для всех."""
+        self._repository.release_attachments(
+            owner_id, ids, client_message_id, self._clock()
+        )
 
     def download(
         self, object_id: UUID, purpose: Purpose, variant: Variant = Variant.ORIGINAL

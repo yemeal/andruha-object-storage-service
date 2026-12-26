@@ -254,7 +254,7 @@ class MinioBlobs:
 
     def delete(self, stored: StoredObject) -> None:
         try:
-            if stored.variants is not None:
+            if stored.intent.needs_variants:
                 for variant in VARIANT_SIZES:
                     self._writer.delete_object(
                         Bucket=self._bucket, Key=stored.variant_key(variant)
