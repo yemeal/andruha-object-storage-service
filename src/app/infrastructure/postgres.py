@@ -68,7 +68,10 @@ class PostgresObjects:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "SELECT file_name, as_file, micro_preview FROM stored_objects LIMIT 0"
+                    "SELECT file_name, as_file, micro_preview, track_references FROM stored_objects LIMIT 0"
+                )
+                conn.execute(
+                    "SELECT client_message_id, released FROM attachment_references LIMIT 0"
                 )
                 conn.execute("SELECT thumbnail, preview FROM media_variants LIMIT 0")
                 conn.execute(
@@ -115,8 +118,8 @@ class PostgresObjects:
             conn.execute(
                 "INSERT INTO stored_objects (object_id, owner_id, upload_request_id, purpose, "
                 "media_type, size_bytes, sha256, status, created_at, upload_expires_at, cleanup_after, "
-                "file_name, as_file) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "file_name, as_file, track_references) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     candidate.object_id,
                     candidate.owner_id,
@@ -131,6 +134,7 @@ class PostgresObjects:
                     candidate.upload_expires_at + cleanup_grace,
                     candidate.intent.file_name,
                     candidate.intent.as_file,
+                    candidate.intent.purpose is Purpose.ATTACHMENT,
                 ),
             )
             return candidate
@@ -209,6 +213,94 @@ class PostgresObjects:
             )
             return {row.object_id: row.object() for row in cursor.fetchall()}
 
+    def retain_attachments(
+        self, owner_id: UUID, ids: tuple[UUID, ...], client_message_id: UUID | None
+    ) -> dict[UUID, StoredObject]:
+        """Проверка всего альбома и регистрация ссылок под одной блокировкой."""
+        with (
+            self._transaction() as conn,
+            conn.cursor(row_factory=class_row(_Row)) as cursor,
+        ):
+            cursor.execute(
+                f"SELECT {OBJECT_COLUMNS}, {VARIANT_COLUMNS} FROM stored_objects "
+                "LEFT JOIN (SELECT * FROM media_variants WHERE version = %s) variants "
+                "USING (object_id) WHERE object_id = ANY(%s) AND owner_id = %s "
+                "AND purpose = 'message_attachment' AND status = 'ready' "
+                "ORDER BY object_id FOR UPDATE OF stored_objects",
+                (VARIANT_VERSION, list(ids), owner_id),
+            )
+            found = {row.object_id: row.object() for row in cursor.fetchall()}
+            if len(found) != len(set(ids)):
+                raise StorageError("object_not_found")
+            if client_message_id is None:
+                # У старого клиента нет ключа отправки. Полноту ссылок доказать нельзя.
+                conn.execute(
+                    "UPDATE stored_objects SET track_references=false "
+                    "WHERE object_id=ANY(%s) AND track_references",
+                    (list(ids),),
+                )
+            else:
+                if conn.execute(
+                    "SELECT 1 FROM attachment_references WHERE object_id=ANY(%s) "
+                    "AND client_message_id=%s AND released LIMIT 1",
+                    (list(ids), client_message_id),
+                ).fetchone():
+                    raise StorageError("object_not_found")
+                conn.execute(
+                    "INSERT INTO attachment_references (object_id, client_message_id) "
+                    "SELECT object_id, %s FROM stored_objects WHERE object_id=ANY(%s) "
+                    "AND track_references ON CONFLICT DO NOTHING",
+                    (client_message_id, list(ids)),
+                )
+            return found
+
+    def release_attachments(
+        self,
+        owner_id: UUID,
+        ids: tuple[UUID, ...],
+        client_message_id: UUID,
+        now: datetime,
+    ) -> None:
+        with self._transaction() as conn:
+            # Тот же порядок блокировок, что при отправке. Чужие и старые файлы неизменны.
+            rows = conn.execute(
+                "SELECT object_id FROM stored_objects WHERE object_id=ANY(%s) "
+                "AND owner_id=%s AND purpose='message_attachment' AND status='ready' "
+                "AND track_references ORDER BY object_id FOR UPDATE",
+                (list(ids), owner_id),
+            ).fetchall()
+            if not rows:
+                return
+            released = conn.execute(
+                "UPDATE attachment_references SET released=true WHERE object_id=ANY(%s) "
+                "AND client_message_id=%s AND NOT released RETURNING object_id",
+                ([row[0] for row in rows], client_message_id),
+            ).fetchall()
+            if not released:
+                return
+            # DELETE RETURNING учитывает и аренду, которую генератор получил
+            # параллельно с удалением. Ждём окончания этой аренды и срока PUT.
+            conn.execute(
+                """
+                WITH unreferenced AS (
+                    SELECT object_id FROM stored_objects o
+                    WHERE object_id = ANY(%s) AND NOT EXISTS (
+                        SELECT 1 FROM attachment_references r
+                        WHERE r.object_id = o.object_id AND NOT r.released
+                    )
+                ), cancelled AS (
+                    DELETE FROM media_variants WHERE object_id IN (SELECT object_id FROM unreferenced)
+                    RETURNING object_id, next_attempt_at
+                )
+                UPDATE stored_objects o SET status = 'expired', micro_preview = NULL,
+                    cleanup_after = GREATEST(cleanup_after, %s, (
+                        SELECT max(next_attempt_at) FROM cancelled WHERE object_id = o.object_id
+                    ))
+                WHERE object_id IN (SELECT object_id FROM unreferenced)
+                """,
+                ([row[0] for row in released], now),
+            )
+
     def _find_banner_crop(
         self, conn: Connection[tuple], owner: UUID, request: UUID, *, lock: bool = False
     ) -> BannerReservation | None:
@@ -260,9 +352,12 @@ class PostgresObjects:
                 "SELECT count(*) FROM stored_objects WHERE owner_id=%s AND created_at>%s",
                 (owner, candidate.banner.created_at - timedelta(hours=1)),
             ).fetchone()
-            if count is None or count[0] + 2 > hourly_limit:
+            outputs = {
+                item.object_id: item for item in (candidate.banner, candidate.poster)
+            }
+            if count is None or count[0] + len(outputs) > hourly_limit:
                 raise StorageError("upload_limit_reached")
-            for stored in (candidate.banner, candidate.poster):
+            for stored in outputs.values():
                 conn.execute(
                     "INSERT INTO stored_objects (object_id,owner_id,upload_request_id,purpose,media_type,size_bytes,sha256,status,created_at,upload_expires_at,cleanup_after,file_name,as_file) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,false)",
                     (
@@ -338,6 +433,12 @@ class PostgresObjects:
 
     def enqueue_variant(self, object_id: UUID, now: datetime) -> None:
         with self._transaction() as conn:
+            # За время между запросом билета и постановкой задания объект могли удалить.
+            if not conn.execute(
+                "SELECT 1 FROM stored_objects WHERE object_id=%s AND status='ready' FOR UPDATE",
+                (object_id,),
+            ).fetchone():
+                raise StorageError("object_not_found")
             _enqueue(conn, object_id, now)
 
     def claim_variant(self, now: datetime, lease: timedelta) -> VariantJob | None:

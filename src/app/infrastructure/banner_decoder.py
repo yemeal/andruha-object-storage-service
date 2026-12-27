@@ -24,8 +24,9 @@ def _crop_box(
     top = math.ceil(y * ih - 1e-8)
     right = min(iw, math.floor((x + width) * iw + 1e-8))
     bottom = min(ih, math.floor((y + height) * ih + 1e-8))
-    w, h = right - left, bottom - top
-    if w <= 0 or h <= 0 or abs(w - h * 8 / 3) > 4:
+    # Округление внутрь может отнять почти два пикселя по каждой оси.
+    # Пропорции проверяем в исходных координатах, площадь — в целых.
+    if right <= left or bottom <= top or abs(width * iw - height * ih * 8 / 3) > 4:
         raise SystemExit(INVALID_CROP)
     return left, top, right, bottom
 
