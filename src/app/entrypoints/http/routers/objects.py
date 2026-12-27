@@ -151,6 +151,16 @@ class ValidateUseRequest(BaseModel):
     ]
 
 
+class ReleaseUseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: Annotated[UUID, Field(alias="ownerId")]
+    client_message_id: Annotated[UUID, Field(alias="clientMessageId")]
+    ids: Annotated[
+        tuple[UUID, ...], Field(alias="objectIds", min_length=1, max_length=10)
+    ]
+
+
 class DownloadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -271,14 +281,23 @@ def authorize_service(
 
 @internal.post("/validate-use", dependencies=[Depends(authorize_service)])
 def validate_use(
-    body: ValidateUseRequest, runtime: Runtime
+    body: ValidateUseRequest,
+    runtime: Runtime,
+    client_message_id: Annotated[
+        UUID | None, Header(alias="X-Client-Message-Id")
+    ] = None,
 ) -> tuple[ObjectDescriptor, ...]:
     return tuple(
         ObjectDescriptor.from_stored(stored)
         for stored in runtime.storage.validate_use(
-            body.owner_id, body.purpose, body.ids
+            body.owner_id, body.purpose, body.ids, client_message_id
         )
     )
+
+
+@internal.post("/release-use", dependencies=[Depends(authorize_service)])
+def release_use(body: ReleaseUseRequest, runtime: Runtime) -> None:
+    runtime.storage.release_use(body.owner_id, body.ids, body.client_message_id)
 
 
 @internal.post("/validate-profile-banner", dependencies=[Depends(authorize_service)])
